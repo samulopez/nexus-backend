@@ -79,6 +79,9 @@ pub struct SPLicense {
     pub clep_sign_state: Option<Box<ClepSignState>>,
     pub encrypted_device_key: Option<Box<EncryptedDeviceKey>>,
     pub content_keys: HashMap<uuid::Uuid, PackedContentKey>,
+    /// Original complete identifiers, including the second GUID used by EAppx.
+    /// The legacy UUID map above retains the XVD/CIK interface.
+    pub full_content_keys: HashMap<Vec<u8>, PackedContentKey>,
     pub keyholder_public_key: Vec<u8>,
     pub keyholder_policies: Vec<u8>,
     pub license_policies: Vec<u8>,
@@ -267,7 +270,10 @@ impl SPLicense {
                 while offset < size {
                     let id_len = read_u16(&mut reader)? as usize;
                     // key_len is always 40
-                    let _key_len = read_u16(&mut reader)? as usize;
+                    let key_len = read_u16(&mut reader)? as usize;
+                    if key_len != 40 || size - offset < 4 + id_len + key_len {
+                        return Err(io::Error::other("invalid packed content key record length").into());
+                    }
 
                     if id_len < 16 {
                         return Err(SPLicenseDecodeError::InvalidPackedContentKeyIdLength {
@@ -275,10 +281,13 @@ impl SPLicense {
                         });
                     }
 
-                    let key_id = read_uuid(&mut reader)?;
-                    let _unknown = read_vec(&mut reader, id_len - 16)?;
+                    let full_id = read_vec(&mut reader, id_len)?;
+                    let key_id = uuid::Uuid::from_bytes_le(full_id[..16].try_into().unwrap());
                     let key = PackedContentKey(read_array(&mut reader)?);
 
+                    if self.full_content_keys.insert(full_id, key).is_some() {
+                        return Err(io::Error::other("duplicate packed content key identifier").into());
+                    }
                     self.content_keys.insert(key_id, key);
                     offset += 4 + id_len + 40;
                 }
@@ -547,4 +556,63 @@ mod tests {
             SPLicense::decode(Cursor::new(data)).expect("Valid UTF-16 package name should decode");
         assert_eq!(license.package_name, test_name);
     }
+}
+
+#[cfg(test)]
+mod content_key_identifier_tests {
+    use super::SPLicense;
+    // The public decoder must retain both GUIDs even when their first GUID is
+    // shared. UUID-only consumers retain their existing map representation.
+    #[test]
+    fn complete_eappx_ids_survive_a_shared_first_guid() {
+        let mut bytes = vec![0; 8];
+        let mut records = Vec::new();
+        for tail in [2, 3] {
+            records.extend_from_slice(&32u16.to_le_bytes());
+            records.extend_from_slice(&40u16.to_le_bytes());
+            records.extend_from_slice(&[1; 16]);
+            records.extend_from_slice(&[tail; 16]);
+            records.extend_from_slice(&[tail; 40]);
+        }
+        bytes.extend_from_slice(&0xcau32.to_le_bytes());
+        bytes.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&records);
+        let license = SPLicense::decode(&bytes[..]).unwrap();
+        let first = [vec![1; 16], vec![2; 16]].concat();
+        let second = [vec![1; 16], vec![3; 16]].concat();
+        assert_eq!(license.full_content_keys.len(), 2);
+        assert!(license.full_content_keys.contains_key(&first));
+        assert!(license.full_content_keys.contains_key(&second));
+        assert_eq!(license.content_keys.len(), 1);
+    }
+
+    #[test]
+    fn wrapped_key_length_must_match_the_declared_record() {
+        for declared in [0u16, 39, 41] {
+            let mut bytes = vec![0; 8];
+            bytes.extend_from_slice(&0xcau32.to_le_bytes());
+            bytes.extend_from_slice(&60u32.to_le_bytes());
+            bytes.extend_from_slice(&16u16.to_le_bytes());
+            bytes.extend_from_slice(&declared.to_le_bytes());
+            bytes.extend_from_slice(&[1; 16]);
+            bytes.extend_from_slice(&[2; 40]);
+            assert!(SPLicense::decode(&bytes[..]).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_sixteen_byte_ids_keep_their_uuid_identity() {
+        let mut bytes = vec![0; 8];
+        bytes.extend_from_slice(&0xcau32.to_le_bytes());
+        bytes.extend_from_slice(&60u32.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(&40u16.to_le_bytes());
+        bytes.extend_from_slice(&[1; 16]);
+        bytes.extend_from_slice(&[2; 40]);
+        let license = SPLicense::decode(&bytes[..]).unwrap();
+        assert_eq!(license.content_keys.len(), 1);
+        assert!(license.content_keys.contains_key(&uuid::Uuid::from_bytes_le([1; 16])));
+        assert!(license.full_content_keys.contains_key(&vec![1; 16]));
+    }
+
 }
