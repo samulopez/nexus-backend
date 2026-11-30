@@ -154,5 +154,10 @@
     "-p",
     "msixvc",
     "package_metadata"
+  ],
+  [
+    "-p",
+    "xodus-service",
+    "session_broker"
   ]
 ]
